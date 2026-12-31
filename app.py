@@ -5,6 +5,7 @@ import io
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
@@ -37,11 +38,29 @@ defaults = {
     "meal": "Breakfast",
     "diet": "Vegetarian",
     "difficulty": "Easy",
+    "language": "English",
+    "pending_ingredients": None,
 }
 
 for key, value in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = value
+
+# Apply detected/transcribed ingredients BEFORE the text_area widget is created.
+# Streamlit does not allow changing a widget's keyed state after instantiation.
+if st.session_state.pending_ingredients is not None:
+    st.session_state.ingredients = st.session_state.pending_ingredients
+    st.session_state.pending_ingredients = None
+
+# Reset callback runs before the widgets are instantiated on the rerun.
+def reset_inputs():
+    st.session_state.ingredients = ""
+    st.session_state.meal = "Breakfast"
+    st.session_state.diet = "Vegetarian"
+    st.session_state.difficulty = "Easy"
+    st.session_state.language = "English"
+    st.session_state.recipe_result = ""
+    st.session_state.pending_ingredients = None
 
 # =========================================
 # CUSTOM CSS
@@ -128,15 +147,109 @@ with left:
     )
     st.caption("Enter ingredients separated by commas.")
 
+    # AI visual ingredient detection: upload an image or take a camera photo.
+    st.markdown("### 📸 Detect Ingredients from a Photo")
+    image_source = st.radio(
+        "Choose image source",
+        ["Upload Photo", "Take Photo"],
+        horizontal=True,
+        key="image_source"
+    )
+    if image_source == "Upload Photo":
+        ingredient_image = st.file_uploader(
+            "Upload a fridge or ingredient photo",
+            type=["jpg", "jpeg", "png", "webp"],
+            key="ingredient_upload"
+        )
+    else:
+        ingredient_image = st.camera_input(
+            "Take a photo of your ingredients",
+            key="ingredient_camera"
+        )
+
+    if ingredient_image is not None:
+        st.image(ingredient_image, caption="Image selected for ingredient detection", use_container_width=True)
+        if st.button("🔍 Detect Ingredients with AI", key="detect_ingredients"):
+            if not API_KEY:
+                st.error("Gemini API key not found. Please check your .env file or Streamlit Secrets.")
+            else:
+                try:
+                    with st.spinner("AI is analyzing the image and identifying visible ingredients..."):
+                        vision_client = genai.Client(api_key=API_KEY)
+                        image_part = types.Part.from_bytes(
+                            data=ingredient_image.getvalue(),
+                            mime_type=ingredient_image.type or "image/jpeg"
+                        )
+                        vision_response = vision_client.models.generate_content(
+                            model=MODEL_NAME,
+                            contents=[
+                                "Identify the food ingredients clearly visible in this image. "
+                                "Return only a comma-separated list of ingredient names. "
+                                "Do not guess hidden ingredients. If uncertain, say 'Unclear'.",
+                                image_part
+                            ]
+                        )
+                        detected_text = (vision_response.text or "").strip()
+                        if detected_text and "unclear" not in detected_text.lower():
+                            st.session_state.pending_ingredients = detected_text
+                            st.success("Ingredients detected! Updating the ingredient box...")
+                            st.rerun()
+                        else:
+                            st.warning("The AI could not confidently identify ingredients. Try a clearer photo.")
+                except Exception as e:
+                    st.error("Image detection failed. Please try another image.")
+                    st.caption(f"Technical details: {e}")
+
+    # Voice ingredient entry: record speech and ask Gemini to transcribe it.
+    st.markdown("### 🎙️ Speak Your Ingredients")
+    st.caption("Record a short voice note listing the ingredients. Gemini will convert your speech into text.")
+    voice_recording = st.audio_input("Record ingredients")
+    if voice_recording is not None:
+        if st.button("📝 Convert Voice to Ingredient Text", key="transcribe_voice"):
+            if not API_KEY:
+                st.error("Gemini API key not found. Please check your .env file or Streamlit Secrets.")
+            else:
+                try:
+                    with st.spinner("AI is listening and converting your voice to text..."):
+                        voice_client = genai.Client(api_key=API_KEY)
+                        audio_part = types.Part.from_bytes(
+                            data=voice_recording.getvalue(),
+                            mime_type=voice_recording.type or "audio/wav"
+                        )
+                        voice_response = voice_client.models.generate_content(
+                            model=MODEL_NAME,
+                            contents=[
+                                "Transcribe the spoken food ingredient names accurately. "
+                                "Return only the ingredient names as a comma-separated list. "
+                                "Do not add explanations or invent ingredients.",
+                                audio_part
+                            ]
+                        )
+                        transcript = (voice_response.text or "").strip()
+                        if transcript:
+                            st.session_state.pending_ingredients = transcript
+                            st.success("Voice converted to text! Updating the ingredient box...")
+                            st.rerun()
+                        else:
+                            st.warning("No ingredient text was detected. Please record again.")
+                except Exception as e:
+                    st.error("Voice transcription failed. Please try again.")
+                    st.caption(f"Technical details: {e}")
+
     meal = st.selectbox(
         "🍽️ Select Your Meal",
-        ["Breakfast", "Lunch", "Dinner", "Snacks"],
+        ["Breakfast", "Lunch", "Dinner", "Snacks", "Dessert"],
         key="meal"
     )
     diet = st.selectbox(
         "🌱 Dietary Preference",
         ["Vegetarian", "Vegan", "Gluten-Free", "Non-Vegetarian"],
         key="diet"
+    )
+    language = st.selectbox(
+        "🌐 Recipe Language",
+        ["English", "Hindi"],
+        key="language"
     )
     difficulty = st.selectbox(
         "👨‍🍳 Cooking Difficulty",
@@ -145,7 +258,7 @@ with left:
     )
 
     generate = st.button("✨ Generate AI Recipes", use_container_width=True)
-    reset = st.button("🔄 Reset", use_container_width=True)
+    reset = st.button("🔄 Reset", use_container_width=True, on_click=reset_inputs)
 
 with right:
     st.subheader("🌿 Smart Cooking")
@@ -165,18 +278,6 @@ with right:
 
     💚 Cook smarter every day
     """)
-
-# =========================================
-# RESET
-# =========================================
-
-if reset:
-    st.session_state.ingredients = ""
-    st.session_state.meal = "Breakfast"
-    st.session_state.diet = "Vegetarian"
-    st.session_state.difficulty = "Easy"
-    st.session_state.recipe_result = ""
-    st.rerun()
 
 # =========================================
 # GEMINI AI RECIPE GENERATOR
@@ -205,6 +306,9 @@ DIETARY PREFERENCE:
 
 COOKING DIFFICULTY:
 {difficulty}
+
+OUTPUT LANGUAGE:
+{language}. Write the complete recipe text, headings, ingredient lists, and cooking steps in this language. Keep the exact recipe heading format "## Recipe 1: Recipe Name" but translate the rest of the section labels into the selected language if Hindi is selected.
 
 RULES:
 1. Prioritize the ingredients provided by the user.
